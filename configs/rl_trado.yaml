@@ -1,0 +1,114 @@
+wandb:
+  entity: null
+  resume: "auto"
+
+experiment:
+  project: "rl_trado"
+  function: "train"
+  start_from_scratch: True
+  total_step: 80
+  save_every: 10
+  eval_every: 10
+  current_epoch: 1
+  deepspeed_file: "1_node_8_gpus_deepspeed_zero3"   # 若单机单卡训练，可忽略或换成单卡配置
+  num_node: 1
+  node_index: 0
+
+model:
+  # —— 双模型路径：必须填写为你机器上的绝对路径 ——
+  ar_model_path:  "/mnt/beegfs/aqh/models/Qwen/Qwen3-4B-Instruct-2507"         # 只推理（AR→THINK）
+  nar_model_path: "/mnt/beegfs/aqh/models/Gen-Verse/TraDo-4B-Instruct"    # 参与优化（NAR→ANSWER）
+
+  # 旧字段保留给历史代码
+  pretrained_model: "/mnt/beegfs/aqh/models/Gen-Verse/TraDo-4B-Instruct"
+  optimized_name: "TraDo-4B-RL-Test"     # ckpt 输出名
+  model_base: "trado"             # 被优化的基座（NAR）
+
+dataset:
+  train_dataset: "MATH_train"     # 例如 "MATH_train"
+  optimization_data: "rl_data"      # rollout 数据名
+  data_type: "math"                 # "math" 或 "code"
+
+# —— NAR 采样（ANSWER）——
+rollout:
+  tensor_parallel_size: 1           # 单卡=1；多卡再调大（注意你的脚本对内存很敏感）
+  max_active: 128                   # 你原来是 256；若 OOM，先降这里
+  num_task_per_step: 64
+  num_response_per_task: 8          # 你原是 16，64*16=1024 条/step 很吃显存；先减半更稳
+  temperature: 0.7                  # NAR 一般略保守
+  max_token: 1024                   # 你原是 2000；先 1024 更稳，OOM 再调
+  block_size: 4
+  denoising_steps_per_block: 4
+  top_p: 0.9
+  top_k: 50
+  remasking_strategy: "low_confidence_dynamic"
+  dynamic_threshold: 0.9
+  start_with_think: False           # THINK 由 AR 负责，这里保持 False
+
+
+# —— AR 采样（THINK，仅推理）——
+ar_rollout:
+  tensor_parallel_size: 1
+  max_active: 128
+  temperature: 0.3                  # THINK 更稳健
+  top_p: 0.9
+  max_token: 2048                   # 控制成本；THINK 太长会拖慢 NAR
+  # block_size: 4
+
+execute:
+  num_chunk: 128                    # 仅 code 评测用；math 任务不影响
+
+training:
+    gradient_checkpointing_enable: True
+    gradient_accumulation_steps: 32
+    batch_size_lm: 1
+    mixed_precision: "bf16"
+    enable_tf32: True
+    seed: 10086
+    num_train_epochs: 1
+    max_grad_norm: 1.0
+    method: "TraceRL" # "random_masking" "TraceRL" "coupled"
+    block_size: 4
+    shrink: 1
+    post_num: 0
+    max_gen_length: 2000
+    max_prompt_len: 784
+    lower_p: 0.1
+    upper_p: 0.9
+    eps: 0.20
+    beta: 0.01
+    use_kl_estimator_k3: True
+
+optimizer:
+  name: adamw
+  params:
+    learning_rate: 1e-6
+    scale_lr: False
+    beta1: 0.9
+    beta2: 0.999
+    weight_decay: 0.0
+    epsilon: 1e-8
+
+lr_scheduler:
+  scheduler: "cosine"
+  params:
+    learning_rate: ${optimizer.params.learning_rate}
+    warmup_steps: 0
+    min_lr_scale: 1.0
+
+evaluation:
+  eval_dataset: "MATH500"
+  data_type: "math"
+  tensor_parallel_size: 1
+  max_active: 16
+  num_response_per_task: 3
+  temperature: 0.7
+  max_token: 1024
+  block_size: 4
+  denoising_steps_per_block: 4
+  top_p: 0.9
+  top_k: [0, 50]                     # ⬅️ 与 remasking_strategy 等长（=2）
+  remasking_strategy: ["low_confidence_dynamic", "low_confidence_static"]
+  dynamic_threshold: 0.9
+  start_with_think: False            # 评测阶段也由脚本先跑 AR 再跑 NAR
+# 注：len(top_k) 必须 == len(remasking_strategy)
