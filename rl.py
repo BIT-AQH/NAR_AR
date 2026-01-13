@@ -4,11 +4,31 @@ import subprocess
 from termcolor import cprint
 
 from omegaconf import DictConfig, ListConfig, OmegaConf
+
+
+env = os.environ.copy()
+env["XDG_CACHE_HOME"] = os.path.expanduser("~/.cache")
+env["TRITON_CACHE_DIR"] = os.path.expanduser("~/.cache/triton")
+env["TORCHINDUCTOR_CACHE_DIR"] = os.path.expanduser("~/.cache/torchinductor")
+
 def get_config():
     cli_conf = OmegaConf.from_cli()
     yaml_conf = OmegaConf.load(cli_conf.config)
     conf = OmegaConf.merge(yaml_conf, cli_conf)
     return conf
+
+# Default envs to stabilize NCCL on single-node GPU boxes and keep logs UTF-8.
+ENV_DEFAULTS = {
+    "PYTHONUTF8": "1",
+    "PYTHONIOENCODING": "utf-8",
+    "NCCL_IB_DISABLE": "1",
+    "NCCL_P2P_DISABLE": "1",
+    "NCCL_SHM_DISABLE": "1",
+}
+
+def apply_env_defaults():
+    for k, v in ENV_DEFAULTS.items():
+        os.environ.setdefault(k, v)
 
 if __name__ == "__main__":
     config = get_config()
@@ -27,15 +47,20 @@ if __name__ == "__main__":
         with open(file_name, "w") as f:
             f.write("")
     
-    def init_value_model(i, cfg):
+    def init_value_model(i, model_base, cfg):
         project_name = cfg.experiment.project
+        if model_base == "sdar":
+            script_name = "init_sdar_value_model.py"
+        elif model_base == "trado":
+            script_name = "init_trado_value_model.py"
         subprocess.run(
-            f'python init_sdar_value_model.py '
+            f'python {script_name} '
             f'config=../configs/{project_name}.yaml '
             f'experiment.current_epoch={i} ',
             shell=True,
             cwd='train',
             check=True,
+            env=env,
         )
     
     if start_from_scratch:
@@ -44,7 +69,7 @@ if __name__ == "__main__":
         begin_with(f"{project_name}/results/results-rl-" + optimized_model.replace("/", ".") + "-" + config.dataset.train_dataset + ".txt")
         begin_with(f"{project_name}/results/results-eval-" + optimized_model.replace("/", ".") + "-" + config.dataset.train_dataset + ".txt")
         if have_value_model:
-            init_value_model(1, config)
+            init_value_model(1, model_base, config)
             optimized_value_model = "../" + project_name + "/ckpt/" + config.model.optimized_value_name
             begin_with(f"{project_name}/results/results-rl-" + optimized_value_model.replace("/", ".") + "-" + config.dataset.train_dataset + ".txt")
     
@@ -86,18 +111,8 @@ if __name__ == "__main__":
             shell=True,
             cwd='reward',
             check=True,
+            env=env,
         )
-    
-    
-    def process_reward(i):
-        cfg_i = f"config=../configs/{project_name}.yaml"
-        ep    = f"experiment.current_epoch={i}"
-
-        base = ["conda", "run", "-n", "CURE2", "--no-capture-output", "python", "-u"]
-
-        subprocess.run(base + ["rl_process_divide_data.py", cfg_i, ep], cwd="reward", check=True)
-        subprocess.run(base + ["llm_process_reward.py",    cfg_i, ep], cwd="sample", check=True)
-        subprocess.run(base + ["rl_process_reward.py",     cfg_i, ep], cwd="reward", check=True)
     
     def execute(i, type):
         subprocess.run(
@@ -108,6 +123,7 @@ if __name__ == "__main__":
             shell=True,
             cwd='reward',
             check=True,
+            env=env,
         )
             
     
@@ -145,6 +161,7 @@ if __name__ == "__main__":
             f'experiment.current_epoch={i} ',
             shell=True,
             check=True,
+            env=env,
         )
     
     if config.dataset.data_type == "code":
@@ -152,11 +169,6 @@ if __name__ == "__main__":
     else:
         is_code_task = False
     
-    if OmegaConf.select(config, "model.process_reward_model", default=MISSING) is not MISSING and config.model.process_reward_model is not None:
-        is_process_reward = True
-    else:
-        is_process_reward = False
-
     i = config.experiment.current_epoch
 
     while i <= config.experiment.total_step:
@@ -165,11 +177,7 @@ if __name__ == "__main__":
         sample(i, "train")
         if is_code_task:
             execute(i, "train")
-        
-        if is_process_reward:
-            process_reward(i)
-        else:
-            reward(i, "train", is_code_task)
+        reward(i, "train", is_code_task)
 
         if have_value_model:
             train(i, target = "value")
@@ -178,7 +186,7 @@ if __name__ == "__main__":
             train(i, target = None)
 
         if i % config.experiment.eval_every == 0:
-            if model_base == "sdar":
+            if model_base in ["sdar", "trado"]:
                 remasking_strategy_list = config.evaluation.remasking_strategy
                 top_k_list = config.evaluation.top_k
                 block_size = config.evaluation.block_size

@@ -5,18 +5,18 @@ _os.environ.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
 
 # Consolidate all caches into the local high-speed disk (NVMe or /dev/shm)
 # Local high-speed cache (NVMe or /dev/shm)
-_cache_root = "/dev/shm/torch_cache"       # or "/local_nvme/torch_cache"
-_os.makedirs(_cache_root, exist_ok=True)
-_os.environ["TORCH_EXTENSIONS_DIR"] = _os.path.join(_cache_root, "torch_extensions")
-_os.environ["TRITON_CACHE_DIR"]      = _os.path.join(_cache_root, "triton")
-_os.environ["XDG_CACHE_HOME"]        = _cache_root
-_os.environ.setdefault("CUDA_MODULE_LOADING", "LAZY")
+# _cache_root = "/dev/shm/torch_cache"       # or "/local_nvme/torch_cache"
+# _os.makedirs(_cache_root, exist_ok=True)
+# _os.environ["TORCH_EXTENSIONS_DIR"] = _os.path.join(_cache_root, "torch_extensions")
+# _os.environ["TRITON_CACHE_DIR"]      = _os.path.join(_cache_root, "triton")
+# _os.environ["XDG_CACHE_HOME"]        = _cache_root
+# _os.environ.setdefault("CUDA_MODULE_LOADING", "LAZY")
 
 
-_os.environ.setdefault("TORCH_NCCL_BLOCKING_WAIT", "1")
-_os.environ.setdefault("TORCH_NCCL_ASYNC_ERROR_HANDLING", "1")
-_os.environ.pop("NCCL_BLOCKING_WAIT", None)
-_os.environ.pop("NCCL_ASYNC_ERROR_HANDLING", None)
+# _os.environ.setdefault("TORCH_NCCL_BLOCKING_WAIT", "1")
+# _os.environ.setdefault("TORCH_NCCL_ASYNC_ERROR_HANDLING", "1")
+# _os.environ.pop("NCCL_BLOCKING_WAIT", None)
+# _os.environ.pop("NCCL_ASYNC_ERROR_HANDLING", None)
 
 import os
 import re

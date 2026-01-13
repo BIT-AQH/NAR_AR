@@ -34,10 +34,10 @@ For LLaDA and MMaDA, use `sft_llada.yaml`.
 ### RL:
 
 For TraDo models, use `rl_trado.yaml` or `multinode_rl_trado.yaml`. 
-If use value model, use `rl_trado_with_value.yaml` or `multinode_rl_trado_with_value.yaml`. For process reward and RLHF, use `rl_trado_process_reward_rlhf_with_value.yaml` or `multinode_rl_trado_process_reward_rlhf_with_value.yaml`.
+If use value model, use `rl_trado_with_value.yaml` or `multinode_rl_trado_with_value.yaml`. 
 
 For SDAR models, use `rl_sdar.yaml` or `multinode_rl_sdar.yaml`. 
-If use value model, use `rl_sdar_with_value.yaml` or `multinode_rl_sdar_with_value.yaml`. For process reward and RLHF, use `rl_sdar_process_reward_rlhf_with_value.yaml` or `multinode_rl_sdar_process_reward_rlhf_with_value.yaml`.
+If use value model, use `rl_sdar_with_value.yaml` or `multinode_rl_sdar_with_value.yaml`. 
 
 For dream and diffu-coder, use `sft_dream.yaml` or `multinode_rl_dream.yaml`. 
 
@@ -122,15 +122,11 @@ fi
 
 ## Some tips:
 
-Not all configs have been tested, if you find a problem, feel free to raise a issue in this repo.
-
 How to resume your training? Simply set `experiment.start_from_scratch = False` and `experiment.current_epoch` as your last RL step.
 
 For model with large block size, use `max_active` smaller, like 16 for block size of 64.
 
 If you have stagnation during inference, decrease `max_active`.
-
-When you are using process reward/rlhf for trado or sdar models, make sure your environment support vllm and jetengine at the same time. One example usage: vllm==0.8.5.post1, torch==2.6.0, python3.10, triton==3.2.0, flash-attn==2.7.4.post1, flashinfer-python==0.3.1
 
 If you find RL training not stable, a common issue for RL, try increase `gradient_accumulation_steps`, `num_task_per_step`, and `num_response_per_task`. Note that in Open-Reaonser-Zero's experiments for llm, even using `gradient_update_step=1` (number of training/update step per RL step), `num_task_per_step=128` and `num_response_per_task=64` with GRPO, the training can be potentially instable (they use value model to stablize).
 

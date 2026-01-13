@@ -9,7 +9,8 @@ tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
 llm = LLM(
     model_path,
     enforce_eager=True,
-    tensor_parallel_size=1,
+    tensor_parallel_size=4,
+    gpu_memory_utilization=0.95,
     mask_token_id=151669,   
     block_length=4
 )
@@ -274,6 +275,3 @@ with open(out_path, "w", encoding="utf-8") as f:
     f.write(html)
 
 print(f"[Trace Viewer] Wrote: {os.path.abspath(out_path)}  (open in your browser)")
-
-
-

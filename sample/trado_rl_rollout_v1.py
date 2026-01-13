@@ -1,0 +1,872 @@
+"""
+Trado RL Rollout Script with AR→NAR Architecture
+
+Architecture:
+    Two-stage generation for high-quality reasoning and answers:
+    
+    Stage A: AR Model (Auto-Regressive, Frozen)
+        - Input: Question
+        - Output: Hidden reasoning (THINK) wrapped in <think>...</think>
+        - Purpose: Generate high-quality, step-by-step reasoning
+        - Training: NO gradient, parameters frozen
+    
+    Stage B: NAR Model (Non-Auto-Regressive, Trainable)
+        - Input: Question + AR's THINK
+        - Output: Final answer in \boxed{}
+        - Purpose: Generate precise final answer based on reasoning
+        - Training: YES gradient, optimized via RL
+    
+    Data Flow:
+        question → AR(frozen) → think → NAR(trainable) → answer → reward
+                                  ↑                          ↓
+                              (no grad)                (optimized)
+
+Key Design:
+    - Only NAR model is optimized during training
+    - AR provides consistent, high-quality reasoning guidance
+    - Final answers for reward calculation come from NAR
+    - Clean separation between reasoning and answer generation
+"""
+
+import os as _os
+_os.environ.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
+
+
+
+
+# Consolidate all caches into the local high-speed disk (NVMe or /dev/shm)
+# Local high-speed cache (NVMe or /dev/shm)
+_cache_root = "/dev/shm/torch_cache"       # or "/local_nvme/torch_cache"
+_os.makedirs(_cache_root, exist_ok=True)
+_os.environ["TORCH_EXTENSIONS_DIR"] = _os.path.join(_cache_root, "torch_extensions")
+_os.environ["TRITON_CACHE_DIR"]      = _os.path.join(_cache_root, "triton")
+_os.environ["XDG_CACHE_HOME"]        = _cache_root
+_os.environ.setdefault("CUDA_MODULE_LOADING", "LAZY")
+
+
+
+_os.environ.setdefault("TORCH_NCCL_BLOCKING_WAIT", "1")
+_os.environ.setdefault("TORCH_NCCL_ASYNC_ERROR_HANDLING", "1")
+_os.environ.pop("NCCL_BLOCKING_WAIT", None)
+_os.environ.pop("NCCL_ASYNC_ERROR_HANDLING", None)
+
+import os
+import re
+import json
+from termcolor import cprint
+import random
+import torch.multiprocessing as mp
+from jinja2 import Template
+
+from omegaconf import DictConfig, ListConfig, OmegaConf
+def get_config():
+    cli_conf = OmegaConf.from_cli()
+    yaml_conf = OmegaConf.load(cli_conf.config)
+    conf = OmegaConf.merge(yaml_conf, cli_conf)
+    return conf
+
+
+
+# obtain prompt (original single-model prompt, kept for code tasks)
+def get_prompt(data_i):
+    return Template(system_prompts).render(problem = data_i["question"])
+
+
+# ==================== AR→NAR Prompt Functions ====================
+
+def build_ar_think_prompt(problem: str) -> str:
+    """
+    Build prompt for AR model to generate reasoning (THINK).
+    AR model should only output reasoning steps, not the final answer.
+    """
+    return (
+        "<|im_start|>user\n"
+        f"{problem}\n"
+        "Think step by step. Respond ONLY with your hidden reasoning wrapped in <think>...</think>. "
+        "DO NOT output the final answer.\n"
+        "<|im_end|>\n"
+        "<|im_start|>assistant\n<think>\n"
+    )
+
+
+def build_nar_answer_prompt(problem: str, think: str) -> str:
+    """
+    Build prompt for NAR model to generate final answer.
+    Inject AR's reasoning and ask for only the final answer in \boxed{}.
+    """
+    return (
+        "<|im_start|>user\n"
+        f"Problem:\n{problem}\n\n"
+        "Here is expert reasoning to guide you:\n"
+        f"<think>\n{think}\n</think>\n\n"
+        "Now provide ONLY the final answer inside \\boxed{{}}. Do not repeat the reasoning.\n"
+        "<|im_end|>\n"
+        "<|im_start|>assistant\n"
+    )
+
+# ==================================================================
+
+
+def extract_final_boxed_answer(s: str):
+    tag = r'\boxed{'
+    start = s.rfind(tag)          # last \boxed{
+    if start == -1:
+        return "Can not extract the answer!"
+
+    i = start + len(tag)
+    depth = 1                    # we are already inside one '{'
+    buf = []
+
+    while i < len(s) and depth:
+        ch = s[i]
+        if ch == '{':
+            depth += 1
+        elif ch == '}':
+            depth -= 1
+            if depth == 0:       # matching '}' for the opening \boxed{
+                break
+        buf.append(ch)
+        i += 1
+
+    return ''.join(buf) if depth == 0 else "Can not extract the answer!"
+
+
+
+
+def extract_code(full_output):
+    matches = re.findall(r"```python(.*?)```", full_output, re.DOTALL)
+    if matches:
+        code_output = matches[-1].strip()
+    else:
+        code_output = "We can not extract the code in the output. "
+    return code_output
+
+
+def get_data_chunk(data, num_node, node_idx):
+    total = len(data)
+    chunk_size = (total + num_node - 1) // num_node 
+    start_idx = node_idx * chunk_size
+    end_idx = min((node_idx + 1) * chunk_size, total)
+    return data[start_idx:end_idx]
+
+
+import socket
+
+def _patch_safe_destroy():
+    import torch.distributed as dist
+    _real_destroy = dist.destroy_process_group
+    def _safe_destroy(group=None):
+        try:
+            if not dist.is_available():
+                return
+            try:
+                if not dist.is_initialized():
+                    return
+            except Exception:
+                return
+            _real_destroy(group)
+        except AssertionError:
+            pass
+    dist.destroy_process_group = _safe_destroy
+
+
+
+def _llm_worker_run(args):
+    (model_path, tp, block_size, sampling_kwargs, vis_ids,
+     prompts_slice, indices_slice, enforce_eager, max_active, store_port) = args
+
+    import os
+    # 1) Setup environment (critical for correct worker behavior)
+    os.environ.setdefault("TORCH_NCCL_BLOCKING_WAIT", "1")
+    os.environ.setdefault("TORCH_NCCL_ASYNC_ERROR_HANDLING", "1")
+    os.environ.pop("NCCL_BLOCKING_WAIT", None)
+    os.environ.pop("NCCL_ASYNC_ERROR_HANDLING", None)
+    os.environ["CUDA_VISIBLE_DEVICES"] = ",".join(map(str, vis_ids))
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(store_port)
+    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+
+    # 1.1) Create a per-worker `sitecustomize.py` and inject it into PYTHONPATH 
+    patch_dir = f"/tmp/je_site_{store_port}"
+    os.makedirs(patch_dir, exist_ok=True)
+    patch_file = os.path.join(patch_dir, "sitecustomize.py")
+    with open(patch_file, "w") as _f:
+        _f.write(
+            "import os\n"
+            "import torch.distributed as dist\n"
+            "_real = dist.init_process_group\n"
+            "def _wrapped(backend, init_method=None, *args, **kwargs):\n"
+            "    port = os.environ.get('JE_TCP_PORT')\n"
+            "    if port and isinstance(init_method, str) and init_method.startswith('tcp://localhost:2333'):\n"
+            "        init_method = f'tcp://127.0.0.1:{port}'\n"
+            "    return _real(backend, init_method, *args, **kwargs)\n"
+            "dist.init_process_group = _wrapped\n"
+        )
+    os.environ["PYTHONPATH"] = patch_dir + (":" + os.environ["PYTHONPATH"] if "PYTHONPATH" in os.environ else "")
+    os.environ["JE_TCP_PORT"] = str(store_port)
+
+    # 2) Import torch and patch the current worker process
+    import torch
+    import torch.distributed as dist
+    _patch_dist_port(store_port)
+    _patch_safe_destroy()
+    torch.cuda.set_device(0)
+
+    print(f"[worker pid={os.getpid()}] CVD={os.environ['CUDA_VISIBLE_DEVICES']}, port={store_port}, prompts={len(prompts_slice)}", flush=True)
+
+    # 3) Import jetengine and create the engine
+    from jetengine_ext.llm import LLM
+    from jetengine_ext.sampling_params import SamplingParams
+
+    llm = LLM(
+        model_path,
+        enforce_eager=enforce_eager,
+        tensor_parallel_size=tp,
+        mask_token_id=151669,
+        block_length=block_size
+    )
+    sp = SamplingParams(**sampling_kwargs)
+    outs = llm.generate_streaming(prompts_slice, sp, max_active=max_active)
+    
+    triples = []
+    for j, o in enumerate(outs):
+        triples.append((
+            indices_slice[j],
+            o["text"],
+            o.get("first_unmask_times", None)
+        ))
+
+    try:
+        if hasattr(llm, "shutdown"):
+            llm.shutdown()
+    except Exception:
+        pass
+
+    return triples
+
+
+
+def _llm_worker_entry(args, out_q):
+    import traceback, os
+    try:
+        res = _llm_worker_run(args)
+        out_q.put(("ok", res))
+    except Exception:
+        out_q.put(("err", {
+            "pid": os.getpid(),
+            "port": args[-1],
+            "traceback": traceback.format_exc(),
+        }))
+
+
+def _find_free_port():
+    s = socket.socket(); s.bind(('', 0))
+    p = s.getsockname()[1]; s.close()
+    return p
+
+def _patch_dist_port(port: int):
+    import torch.distributed as _dist
+    _real_init = _dist.init_process_group
+
+    def _wrapped(backend, init_method=None, *args, **kwargs):
+        if isinstance(init_method, str) and init_method.startswith("tcp://localhost:2333"):
+            init_method = f"tcp://127.0.0.1:{port}"
+        return _real_init(backend, init_method, *args, **kwargs)
+
+    _dist.init_process_group = _wrapped
+
+
+import random 
+def random_select(data_list, random_k):
+    data_list = random.sample(data_list, random_k)
+    return data_list
+
+if __name__ == "__main__":
+
+
+
+    tp = int(get_config().rollout.tensor_parallel_size)
+
+    if tp == 1:
+        os.environ.setdefault("TORCH_NCCL_ASYNC_ERROR_HANDLING", "1")
+        os.environ.setdefault("TORCH_NCCL_BLOCKING_WAIT", "1")
+        os.environ.setdefault("NCCL_P2P_DISABLE", "1")
+        os.environ.setdefault("NCCL_IB_DISABLE", "1")
+    else:
+        for k in [
+            "NCCL_P2P_DISABLE", "NCCL_IB_DISABLE",
+            "TORCH_NCCL_BLOCKING_WAIT", "TORCH_NCCL_ASYNC_ERROR_HANDLING",
+            "NCCL_BLOCKING_WAIT", "NCCL_ASYNC_ERROR_HANDLING",
+        ]:
+            os.environ.pop(k, None)
+
+
+
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    import os, sys, atexit, signal, torch.distributed as dist
+
+
+    def _set_arch():
+        try:
+            if torch.cuda.is_available():
+                major, minor = torch.cuda.get_device_capability(0)
+                os.environ["TORCH_CUDA_ARCH_LIST"] = f"{major}.{minor}"
+        except Exception:
+            pass
+    _set_arch()
+
+    
+
+    if "MASTER_PORT" not in os.environ:
+        os.environ["MASTER_ADDR"] = "127.0.0.1"
+        os.environ["MASTER_PORT"] = str(_find_free_port())
+
+    _llm = None
+    _child_ps = []
+
+    def _cleanup():
+        global _llm
+        try:
+            if _llm is not None and hasattr(_llm, "shutdown"):
+                _llm.shutdown()
+        except Exception:
+            pass
+        for p in _child_ps:
+            try:
+                if hasattr(p, "terminate"): p.terminate()
+            except Exception:
+                pass
+        for p in _child_ps:
+            try:
+                if hasattr(p, "join"): p.join(timeout=2)
+            except Exception:
+                pass
+
+    atexit.register(_cleanup)
+    def _sig_handler(sig, frame):
+        _cleanup()
+        sys.exit(130 if sig == signal.SIGINT else 143)
+
+    signal.signal(signal.SIGINT,  _sig_handler)
+    signal.signal(signal.SIGTERM, _sig_handler)
+
+
+
+
+
+
+
+
+
+    config = get_config()
+
+    try:
+        if mp.get_start_method(allow_none=True) != "spawn":
+            mp.set_start_method("spawn", force=True)
+    except RuntimeError:
+        pass
+
+    
+    
+    system_prompts = '''<|im_start|>user\n{{problem}}\nPlease reason step by step, and put your final answer within \\boxed{}.<|im_end|>\n<|im_start|>assistant\n'''
+    if config.rollout.start_with_think:
+        system_prompts = '''<|im_start|>user\nYou need to put your final answer in \\boxed{}. This is the problem:\n{{problem}}<|im_end|>\n<|im_start|>assistant<think>\n'''
+
+
+    project_name = config.experiment.project
+
+    if config.experiment.current_epoch == 1:
+        pretrained_model = config.model.pretrained_model
+    else:
+        pretrained_model = "../" + project_name + "/ckpt/" + config.model.optimized_name
+
+    code_task = False
+    if config.experiment.function == "train":
+        dataset = config.dataset.train_dataset
+        k_sample = config.rollout.num_response_per_task
+
+        if config.dataset.data_type == "code":
+            code_task = True
+            system_prompts_function = '''<|im_start|>user\n{{problem}}\nPlace your code within a single Python code block ```python ```. Do not include more than one code block. <|im_end|>\n<|im_start|>assistant\n'''
+            system_prompts_stdio = '''<|im_start|>user\nThis is the problem:\n{{problem}}\nYou should put your code in ```python ```. Use input() to read input and print() to produce output in your script. <|im_end|>\n<|im_start|>assistant\n'''
+            if config.rollout.start_with_think:
+                system_prompts_stdio = '''<|im_start|>user\nThis is the problem:\n{{problem}}\nYou should put your code in ```python ```. Use input() to read input and print() to produce output in your script. <|im_end|>\n<|im_start|>assistant<think>\n'''
+
+        outputs_name = "rl-" + pretrained_model.replace("/", ".") + "-" + dataset
+        
+    elif config.experiment.function == "evaluation":
+        dataset = config.evaluation.eval_dataset
+        if config.evaluation.data_type == "code":
+            code_task = True
+            system_prompts_function = '''<|im_start|>user\n{{problem}}\nPlace your code within a single Python code block ```python ```. Do not include more than one code block. <|im_end|>\n<|im_start|>assistant\n'''
+            system_prompts_stdio = '''<|im_start|>user\nThis is the problem:\n{{problem}}\nYou should put your code in ```python ```. Use input() to read input and print() to produce output in your script. <|im_end|>\n<|im_start|>assistant\n'''
+            if config.rollout.start_with_think:
+                system_prompts_stdio = '''<|im_start|>user\nThis is the problem:\n{{problem}}\nYou should put your code in ```python ```. Use input() to read input and print() to produce output in your script. <|im_end|>\n<|im_start|>assistant<think>\n'''
+
+        k_sample = config.evaluation.num_response_per_task
+
+        config.rollout.tensor_parallel_size = config.evaluation.tensor_parallel_size
+        config.rollout.max_active = config.evaluation.max_active
+        config.rollout.max_token = config.evaluation.max_token
+        config.rollout.remasking_strategy = config.evaluation.remasking_strategy
+        config.rollout.dynamic_threshold = config.evaluation.dynamic_threshold
+        config.rollout.denoising_steps_per_block = config.evaluation.denoising_steps_per_block
+        config.rollout.temperature = config.evaluation.temperature
+        config.rollout.top_p = config.evaluation.top_p
+        config.rollout.top_k = config.evaluation.top_k
+        config.rollout.block_size = config.evaluation.block_size
+
+        outputs_name = "eval-" + pretrained_model.replace("/", ".") + "-" + dataset
+    
+
+    
+
+    with open("../data/" + dataset + ".json", 'r') as f:
+        data = json.load(f)
+
+    num_node = config.experiment.num_node
+    node_index = config.experiment.node_index
+    if num_node > 1:
+        if config.experiment.function == "train":
+            random.shuffle(data)
+        data = get_data_chunk(data, num_node, node_index)
+
+
+    if config.experiment.function == "train":
+        random_select_num = config.rollout.num_task_per_step
+        random_select_num = int(random_select_num / num_node)
+        random_select_num = min(random_select_num, len(data))
+        data = random_select(data, random_select_num)
+    num = len(data)
+
+    # ==================== Model Paths ====================
+    # Get AR and NAR model paths from config
+    ar_model_path = os.path.expanduser(
+        getattr(config.model, "ar_model_path", pretrained_model)
+    )
+    nar_model_path = os.path.expanduser(
+        getattr(config.model, "nar_model_path", pretrained_model)
+    )
+    
+    # Use NAR tokenizer for length calculation
+    tokenizer = AutoTokenizer.from_pretrained(nar_model_path, trust_remote_code=True)
+    
+    block_size = config.rollout.block_size
+    
+
+    # ==================== Check if AR-NAR mode is enabled ====================
+    use_ar_nar = hasattr(config.model, "ar_model_path") and hasattr(config.model, "nar_model_path")
+    
+    if use_ar_nar:
+        cprint("=" * 80, "cyan")
+        cprint("AR→NAR Architecture Enabled", "cyan", attrs=["bold"])
+        cprint(f"AR Model:  {ar_model_path}", "cyan")
+        cprint(f"NAR Model: {nar_model_path}", "cyan")
+        cprint("=" * 80, "cyan")
+    else:
+        cprint("Using traditional single-model generation", "yellow")
+
+
+    # initialization
+    generation_prompts = []
+    prefix_list = []
+    index_list = []
+    for i in range(num):
+        # preprocess
+        if code_task:
+            if data[i]["test_method"] == "stdio":
+                system_prompts = system_prompts_stdio
+                prefix_list = prefix_list + [None] * k_sample
+            else:
+                system_prompts = system_prompts_function + data[i]["prefix"]
+                prefix_list = prefix_list + [data[i]["prefix"]] * k_sample
+        generation_prompts = generation_prompts + [get_prompt(data[i])] * k_sample
+        
+        index_list = index_list + [i] * k_sample
+        data[i]["full_output"] = []
+        data[i]["step_map"] = []
+        data[i]["extracted_output"] = []
+        data[i]["response_length"] = []
+        data[i]["prompt"] = get_prompt(data[i])
+        
+        # Initialize AR-NAR specific fields
+        if use_ar_nar and not code_task:
+            data[i]["ar_thinks"] = []
+    
+
+
+    # ==================== Generation Logic ====================
+    
+    if use_ar_nar and not code_task:
+        # ========== AR→NAR Two-Stage Generation ==========
+        from jetengine_ext.llm import LLM
+        from jetengine_ext.sampling_params import SamplingParams
+        
+        cprint("=" * 80, "green")
+        cprint("Starting AR→NAR Two-Stage Generation", "green", attrs=["bold"])
+        cprint("=" * 80, "green")
+        
+        # ----------------- Stage A: AR generates THINK -----------------
+        cprint("\n[Stage A] AR Model: Generating Reasoning (THINK)...", "cyan", attrs=["bold"])
+        
+        # Get AR rollout config (fallback to regular rollout if not specified)
+        ar_config = getattr(config, "ar_rollout", config.rollout)
+        
+        ar_prompts = []
+        task_indices = []  # Track which task each prompt belongs to
+        for i in range(num):
+            for _ in range(k_sample):
+                ar_prompts.append(build_ar_think_prompt(data[i]["question"]))
+                task_indices.append(i)
+        
+        # AR sampling parameters
+        ar_sp = SamplingParams(
+            temperature=float(getattr(ar_config, "temperature", 0.3)),
+            topk=int(getattr(ar_config, "top_k", 0)),
+            topp=float(getattr(ar_config, "top_p", 0.9)),
+            max_tokens=int(getattr(ar_config, "max_token", 1024)),
+            block_length=block_size
+        )
+        
+        ar_tp = int(getattr(ar_config, "tensor_parallel_size", 1))
+        ar_max_active = int(getattr(ar_config, "max_active", 128))
+        
+        # Create AR engine
+        # Note: Even for traditional AR models, jetengine requires mask_token_id to be set
+        ar_llm = LLM(
+            ar_model_path,
+            enforce_eager=True,
+            tensor_parallel_size=ar_tp,
+            mask_token_id=151669,  # Required by jetengine, even if not used by the model
+            block_length=block_size
+        )
+        
+        # Generate with AR
+        ar_outputs = ar_llm.generate_streaming(ar_prompts, ar_sp, max_active=ar_max_active)
+        
+        # Extract THINK content
+        think_list = []
+        pattern = re.compile(r"<think>(.*?)</think>", re.DOTALL)
+        for o in ar_outputs:
+            text = o["text"]
+            match = pattern.search(text)
+            if match:
+                think_list.append(match.group(1).strip())
+            else:
+                # If no <think> tags, use the whole output
+                think_list.append(text.strip())
+        
+        # Cleanup AR engine
+        try:
+            if hasattr(ar_llm, "shutdown"):
+                ar_llm.shutdown()
+        except Exception:
+            pass
+        
+        cprint(f"✓ Generated {len(think_list)} THINK outputs from AR model", "green")
+        
+        
+        # ----------------- Stage B: NAR generates ANSWER -----------------
+        cprint("\n[Stage B] NAR Model: Generating Answers (based on THINK)...", "cyan", attrs=["bold"])
+        
+        # Build NAR prompts with AR's thinking
+        nar_prompts = []
+        for j, i_task in enumerate(task_indices):
+            nar_prompts.append(build_nar_answer_prompt(data[i_task]["question"], think_list[j]))
+        
+        # NAR sampling parameters
+        nar_sp = SamplingParams(
+            temperature=float(config.rollout.temperature),
+            topk=int(config.rollout.top_k),
+            topp=float(config.rollout.top_p),
+            max_tokens=int(config.rollout.max_token),
+            remasking_strategy=config.rollout.remasking_strategy,
+            block_length=block_size,
+            denoising_steps=int(config.rollout.denoising_steps_per_block),
+            dynamic_threshold=float(config.rollout.dynamic_threshold)
+        )
+        
+        nar_tp = int(config.rollout.tensor_parallel_size)
+        nar_max_active = int(config.rollout.max_active)
+        
+        # Create NAR engine
+        nar_llm = LLM(
+            nar_model_path,
+            enforce_eager=(nar_tp == 1),
+            tensor_parallel_size=nar_tp,
+            mask_token_id=151669,
+            block_length=block_size
+        )
+        
+        # Generate with NAR
+        nar_outputs = nar_llm.generate_streaming(nar_prompts, nar_sp, max_active=nar_max_active)
+        
+        # Extract outputs and step maps
+        restored_outputs = []
+        restored_steps = []
+        for o in nar_outputs:
+            restored_outputs.append(o["text"])
+            restored_steps.append(o.get("first_unmask_times", []))
+        
+        # Cleanup NAR engine
+        try:
+            if hasattr(nar_llm, "shutdown"):
+                nar_llm.shutdown()
+        except Exception:
+            pass
+        
+        cprint(f"✓ Generated {len(restored_outputs)} ANSWER outputs from NAR model", "green")
+        
+        # Store AR thinks in data
+        for j, i_task in enumerate(task_indices):
+            data[i_task]["ar_thinks"].append(think_list[j])
+        
+        cprint("\n" + "=" * 80, "green")
+        cprint("Two-Stage Generation Completed!", "green", attrs=["bold"])
+        cprint("=" * 80, "green")
+        
+    else:
+        # ========== Traditional Single-Model Generation ==========
+        cprint("start generation...", "green")
+
+        all_prompts = generation_prompts
+        N = len(all_prompts)
+
+        shuffled_idx     = list(range(N))
+        random.shuffle(shuffled_idx)
+        shuffled_prompts = [all_prompts[i] for i in shuffled_idx]
+
+
+        import torch, math
+        print(f"[preflight] CUDA_VISIBLE_DEVICES={os.environ.get('CUDA_VISIBLE_DEVICES')}")
+        print(f"[preflight] parent sees torch.cuda.device_count()={torch.cuda.device_count()}")
+
+        cvd = os.environ.get("CUDA_VISIBLE_DEVICES")
+        if cvd:
+            visible_gpus = [x.strip() for x in cvd.split(",") if x.strip() != ""]
+            device_ids = [int(x) for x in visible_gpus]         
+        else:
+            device_ids = list(range(torch.cuda.device_count()))
+        
+        gpu_num = len(device_ids)     
+        tp = int(config.rollout.tensor_parallel_size)
+        assert gpu_num >= tp, f"Visible GPUs ({gpu_num}) < tensor_parallel_size ({tp})."
+        assert gpu_num >= 1, "No GPU visible"
+        if tp > 1:
+            ngroups = 1
+        else:
+            ngroups = max(1, gpu_num // max(1, tp))
+        
+        groups = [ device_ids[i*tp : (i+1)*tp] for i in range(ngroups) ]
+
+        sampling_kwargs = dict(
+            temperature          = config.rollout.temperature,
+            topk                 = config.rollout.top_k,
+            topp                 = config.rollout.top_p,
+            max_tokens           = config.rollout.max_token,
+            remasking_strategy   = config.rollout.remasking_strategy,
+            block_length         = block_size,
+            denoising_steps      = config.rollout.denoising_steps_per_block,
+            dynamic_threshold    = config.rollout.dynamic_threshold
+        )
+        max_active_local = config.rollout.max_active
+
+        def _chunk_by_groups(lst, ng):
+            L = len(lst)
+            if ng <= 1: return [lst]
+            chunk_size = math.ceil(L / ng)
+            return [ lst[i*chunk_size : min((i+1)*chunk_size, L)] for i in range(ng) ]
+
+        prompt_chunks = _chunk_by_groups(shuffled_prompts, ngroups)
+        index_chunks  = _chunk_by_groups(shuffled_idx,     ngroups)
+
+        for a, b in zip(prompt_chunks, index_chunks):
+            assert len(a) == len(b)
+
+        seq_pairs = []
+
+        if ngroups == 1:
+            from jetengine_ext.llm import LLM
+            from jetengine_ext.sampling_params import SamplingParams
+
+            os.environ["CUDA_VISIBLE_DEVICES"] = ",".join(map(str, groups[0]))
+            import torch
+            torch.cuda.set_device(0)
+
+            model_path = nar_model_path if use_ar_nar else os.path.expanduser(pretrained_model)
+            
+            if config.rollout.tensor_parallel_size > 1:
+                enforce_eager = False
+            else:
+                enforce_eager = True
+            llm = LLM(
+                model_path,
+                enforce_eager=enforce_eager,
+                tensor_parallel_size=config.rollout.tensor_parallel_size,
+                mask_token_id=151669,
+                block_length=block_size
+            )
+            _llm = llm
+
+            sampling_params = SamplingParams(
+                temperature=config.rollout.temperature,
+                topk=config.rollout.top_k,
+                topp=config.rollout.top_p,
+                max_tokens=config.rollout.max_token,
+                remasking_strategy=config.rollout.remasking_strategy,
+                block_length=block_size,
+                denoising_steps=config.rollout.denoising_steps_per_block,
+                dynamic_threshold=config.rollout.dynamic_threshold
+            )
+            try:
+                outputs = llm.generate_streaming(prompt_chunks[0], sampling_params, max_active=config.rollout.max_active)
+                for j, o in enumerate(outputs):
+                    seq_pairs.append( (
+                        index_chunks[0][j],
+                        o["text"],
+                        o.get("first_unmask_times", None)
+                    ) )
+            finally:
+                _cleanup()
+        else:
+            ctx = mp.get_context("spawn")
+            enforce_eager_local = False if tp > 1 else True
+
+            base_port = 29000
+            store_ports = [base_port + g for g in range(ngroups)]
+
+            out_q = ctx.Queue()
+            procs = []
+            
+            model_path = nar_model_path if use_ar_nar else os.path.expanduser(pretrained_model)
+            
+            for g in range(ngroups):
+                if len(prompt_chunks[g]) == 0:
+                    continue
+                args = (
+                    model_path, tp, block_size, sampling_kwargs, groups[g],
+                    prompt_chunks[g], index_chunks[g],
+                    enforce_eager_local, max_active_local, store_ports[g],
+                )
+                p = ctx.Process(target=_llm_worker_entry, args=(args, out_q), daemon=False)
+                p.start()
+                procs.append(p)
+                _child_ps.append(p)  
+
+            import queue, time
+
+            results_needed = len(procs)
+            results_got = 0
+
+            while results_got < results_needed:
+                try:
+                    kind, payload = out_q.get(timeout=1800)
+                except queue.Empty:
+                    dead = [p for p in procs if not p.is_alive()]
+                    if dead:
+                        for p in dead:
+                            print(f"[parent] worker pid={p.pid} exitcode={p.exitcode} (no result)", flush=True)
+                        for p in procs:
+                            if p.is_alive():
+                                p.terminate()
+                        for p in procs:
+                            p.join(timeout=5)
+                        raise RuntimeError("Some workers died without returning results. See logs above.")
+                    continue
+
+                if kind == "ok":
+                    seq_pairs.extend(payload)
+                    results_got += 1
+                else:  # "err"
+                    print(f"[parent] worker error on port {payload['port']} pid {payload['pid']}:\n{payload['traceback']}", flush=True)
+                    for p in procs:
+                        if p.is_alive():
+                            p.terminate()
+                    for p in procs:
+                        p.join(timeout=5)
+                    raise RuntimeError("Worker failed. See traceback above.")
+
+            for p in procs:
+                p.join()
+
+
+        # ------------------- restore original order -------------------
+        restored_outputs = [None] * N
+        restored_steps   = [None] * N
+
+        for item in seq_pairs:
+            if len(item) == 2:
+                gi, text = item
+                steps = None
+            else:
+                gi, text, steps = item
+            restored_outputs[gi] = text
+            restored_steps[gi]   = steps
+
+
+        for i in range(N):
+            if restored_outputs[i] is None:
+                restored_outputs[i] = ""
+            if restored_steps[i] is None:
+                restored_steps[i] = []
+
+        cprint("generation job done!", "green")
+
+
+
+    # ==================== Calculate Response Lengths ====================
+    def get_token_lengths(strings, tokenizer):
+        pad_token = tokenizer.pad_token
+        escaped = re.escape(pad_token) if pad_token else ""
+        pattern = rf"(?:{escaped})+" if escaped else ""
+        remove_pattern = escaped
+
+        collapse_re = re.compile(pattern) if pattern else None
+
+        lengths = []
+        for s in strings:
+            if collapse_re:
+                s_clean = collapse_re.sub(lambda _: pad_token if isinstance(pad_token, str) else '', s)
+                s_clean = re.sub(remove_pattern, '', s_clean)
+            else:
+                s_clean = s
+            lengths.append(len(tokenizer.encode(s_clean, add_special_tokens=False)))
+        return lengths
+
+    response_length = get_token_lengths(restored_outputs, tokenizer)
+    mean_response_length = sum(response_length) / max(1, len(response_length))
+    
+    cprint(f"\nMean response length: {mean_response_length:.2f} tokens", "yellow")
+
+
+
+    # ==================== Process Generated Outputs ====================
+    i = 0
+    for full_output in restored_outputs:
+        if code_task:
+            if data[int(i/k_sample)]["test_method"] == "function":
+                extracted_output = extract_code(prefix_list[i] + full_output)
+            else:
+                extracted_output = extract_code(full_output)
+        else:
+            extracted_output = extract_final_boxed_answer(full_output)
+        
+        index_i = index_list[i]
+        data[index_i]["full_output"].append(full_output)
+        step_map_i = restored_steps[i] if restored_steps[i] is not None else []
+        data[index_i]["step_map"].append(step_map_i)
+        data[index_i]["extracted_output"].append(extracted_output)
+        data[index_i]["response_length"].append(response_length[i])
+        i += 1
+
+    # output the data
+    if num_node > 1:
+        output_file_name = "../" + project_name + f"/temp_data/outputs-{node_index}-" + outputs_name + ".json"
+    else:
+        output_file_name = "../" + project_name + "/temp_data/outputs-" + outputs_name + ".json"
+    os.makedirs(os.path.dirname(output_file_name), exist_ok=True)
+    with open(output_file_name, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
+    
+    cprint(f"\n✓ Results saved to: {output_file_name}", "green", attrs=["bold"])
