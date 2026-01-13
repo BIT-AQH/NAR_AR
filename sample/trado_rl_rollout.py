@@ -1,30 +1,29 @@
 """
-Trado RL Rollout Script with AR→NAR Architecture
+Trado RL Rollout Script with NAR→AR Architecture
 
 Architecture:
     Two-stage generation for high-quality reasoning and answers:
     
-    Stage A: AR Model (Auto-Regressive, Frozen)
+    Stage A: NAR Model (Non-Auto-Regressive, Trainable)
         - Input: Question
         - Output: Hidden reasoning (THINK) wrapped in <think>...</think>
         - Purpose: Generate high-quality, step-by-step reasoning
-        - Training: NO gradient, parameters frozen
-    
-    Stage B: NAR Model (Non-Auto-Regressive, Trainable)
-        - Input: Question + AR's THINK
-        - Output: Final answer in \boxed{}
-        - Purpose: Generate precise final answer based on reasoning
         - Training: YES gradient, optimized via RL
     
+    Stage B: AR Model (Auto-Regressive, Frozen)
+        - Input: Question + NAR's THINK
+        - Output: Final answer in \boxed{}
+        - Purpose: Generate precise final answer based on reasoning
+        - Training: NO gradient, parameters frozen
+    
     Data Flow:
-        question → AR(frozen) → think → NAR(trainable) → answer → reward
+        question → NAR(trainable) → think → AR(frozen) → answer → reward
                                   ↑                          ↓
-                              (no grad)                (optimized)
-
+                              (optimized)                (no grad)
 Key Design:
     - Only NAR model is optimized during training
     - AR provides consistent, high-quality reasoning guidance
-    - Final answers for reward calculation come from NAR
+    - Final answers for reward calculation come from AR
     - Clean separation between reasoning and answer generation
 """
 
@@ -36,73 +35,108 @@ _os.environ.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
 
 # Consolidate all caches into the local high-speed disk (NVMe or /dev/shm)
 # Local high-speed cache (NVMe or /dev/shm)
-_cache_root = "/dev/shm/torch_cache"       # or "/local_nvme/torch_cache"
-_os.makedirs(_cache_root, exist_ok=True)
-_os.environ["TORCH_EXTENSIONS_DIR"] = _os.path.join(_cache_root, "torch_extensions")
-_os.environ["TRITON_CACHE_DIR"]      = _os.path.join(_cache_root, "triton")
-_os.environ["XDG_CACHE_HOME"]        = _cache_root
-_os.environ.setdefault("CUDA_MODULE_LOADING", "LAZY")
+# _cache_root = "/dev/shm/torch_cache"       # or "/local_nvme/torch_cache"
+# _os.makedirs(_cache_root, exist_ok=True)
+# _os.environ["TORCH_EXTENSIONS_DIR"] = _os.path.join(_cache_root, "torch_extensions")
+# _os.environ["TRITON_CACHE_DIR"]      = _os.path.join(_cache_root, "triton")
+# _os.environ["XDG_CACHE_HOME"]        = _cache_root
+# _os.environ.setdefault("CUDA_MODULE_LOADING", "LAZY")
 
 
 
-_os.environ.setdefault("TORCH_NCCL_BLOCKING_WAIT", "1")
-_os.environ.setdefault("TORCH_NCCL_ASYNC_ERROR_HANDLING", "1")
-_os.environ.pop("NCCL_BLOCKING_WAIT", None)
-_os.environ.pop("NCCL_ASYNC_ERROR_HANDLING", None)
+# _os.environ.setdefault("TORCH_NCCL_BLOCKING_WAIT", "1")
+# _os.environ.setdefault("TORCH_NCCL_ASYNC_ERROR_HANDLING", "1")
+# _os.environ.pop("NCCL_BLOCKING_WAIT", None)
+# _os.environ.pop("NCCL_ASYNC_ERROR_HANDLING", None)
 
 import os
+import gc
 import re
 import json
+import socket
+import torch, math
+import gc
 from termcolor import cprint
 import random
 import torch.multiprocessing as mp
 from jinja2 import Template
-
+from transformers import AutoModelForCausalLM, AutoTokenizer
+from vllm import LLM, SamplingParams
 from omegaconf import DictConfig, ListConfig, OmegaConf
+from jetengine_ext.llm import LLM as JetLLM
+from jetengine_ext.sampling_params import SamplingParams as JetSamplingParams
+
+
 def get_config():
     cli_conf = OmegaConf.from_cli()
     yaml_conf = OmegaConf.load(cli_conf.config)
     conf = OmegaConf.merge(yaml_conf, cli_conf)
     return conf
 
-
-
 # obtain prompt (original single-model prompt, kept for code tasks)
 def get_prompt(data_i):
     return Template(system_prompts).render(problem = data_i["question"])
 
+def shutdown_vllm(llm_obj):
+    try:
+        # 常见：llm_obj.llm_engine.shutdown()
+        if hasattr(llm_obj, "llm_engine") and hasattr(llm_obj.llm_engine, "shutdown"):
+            llm_obj.llm_engine.shutdown()
+        # 有些版本：llm_obj.engine.shutdown()
+        elif hasattr(llm_obj, "engine") and hasattr(llm_obj.engine, "shutdown"):
+            llm_obj.engine.shutdown()
+    except Exception as e:
+        print(f"[WARN] vLLM shutdown failed: {e}")
+    finally:
+        del llm_obj
+        gc.collect()
+        torch.cuda.empty_cache()
+        torch.cuda.ipc_collect()
 
-# ==================== AR→NAR Prompt Functions ====================
 
-def build_ar_think_prompt(problem: str, code_task: bool = False) -> str:
+
+# ==================== NAR→AR Prompt Functions ====================
+
+def build_nar_think_prompt(problem: str, k: int = 3, code_task: bool = False) -> str:
     """
-    Build prompt for AR model to generate reasoning (THINK).
-    AR model should only output reasoning steps, not the final answer.
+    Build prompt for the NAR model to generate hidden reasoning (THINK).
+    NAR model should only output reasoning slots, not the final answer.
+    
+    The model must output K reasoning slots (multi-perspective),
+    not a single causal chain.
     """
+    # 自动生成 s1: ... s2: ... ... sK: ...
+    slot_format = "\n".join([f"s{i}: ..." for i in range(1, k + 1)])
+
+    common_instruction = (
+        f"{problem}\n"
+        f"You should generate {k} reasoning slots/nodes about this problem.\n"
+        "These slots are NOT a single causal sequence, but multiple reasoning fragments "
+        "from different perspectives around the same question.\n"
+        "Format your hidden reasoning as:\n"
+        f"{slot_format}\n"
+    )
+
+    # Code-task specialization
     if code_task:
-        return (
-            "<|im_start|>user\n"
-            f"{problem}\n"
-            "Think step by step about the solution. Respond ONLY with your hidden reasoning wrapped in <think>...</think>. "
-            "DO NOT output the code yet.\n"
-            "<|im_end|>\n"
-            "<|im_start|>assistant\n<think>\n"
-        )
+        constraint = "DO NOT output any code."
     else:
-        return (
-            "<|im_start|>user\n"
-            f"{problem}\n"
-            "Think step by step. Respond ONLY with your hidden reasoning wrapped in <think>...</think>. "
-            "DO NOT output the final answer.\n"
-            "<|im_end|>\n"
-            "<|im_start|>assistant\n<think>\n"
-        )
+        constraint = "DO NOT output the final answer."
+
+    return (
+        "<|im_start|>user\n"
+        + common_instruction +
+        f"Respond ONLY with your hidden reasoning slots wrapped in <think>...</think>. {constraint}\n"
+        "<|im_end|>\n"
+        "<|im_start|>assistant\n<think>\n"
+    )
 
 
-def build_nar_answer_prompt(problem: str, think: str, code_task: bool = False, test_method: str = "function") -> str:
+
+def build_ar_answer_prompt(problem: str, think: str, code_task: bool = False, test_method: str = "function") -> str:
     """
-    Build prompt for NAR model to generate final answer.
-    Inject AR's reasoning and ask for only the final answer.
+    Build prompt for the AR model to generate the final answer.
+    Inject NAR's reasoning and ask for only the final answer.
     
     For code tasks: output code in ```python ``` block
     For math tasks: output answer in \boxed{}
@@ -138,6 +172,96 @@ def build_nar_answer_prompt(problem: str, think: str, code_task: bool = False, t
             "<|im_end|>\n"
             "<|im_start|>assistant\n"
         )
+
+
+# ==================== Prm Verification Functions ====================
+
+
+        # ---------------- helpers ----------------
+def extract_slots_with_prefix(text: str):
+    """
+    提取形如:
+    s1: ...
+    s2: ...
+    的段落（跨行），并保留 "sX:" 前缀。
+    """
+    if not text:
+        return []
+    pattern = r"(s\d+:\s*.*?)(?=\n\s*s\d+:\s*|$)"
+    matches = re.findall(pattern, text, flags=re.S | re.I)
+    return [m.strip() for m in matches]
+
+def extract_prm_verdicts(verification_cot: str) -> dict:
+    """
+    从 PRM 格式的 verification cot 中提取 slot 对应的 verdicts。
+
+    Args:
+        verification_cot (str): PRM 格式的 verification cot，包含多个 slot 的内容。
+
+    Returns:
+        dict: 一个字典，键为 slot 编号（如 "s1"），值为该 slot 对应的 verdict（"correct" 或 "incorrect"）。
+        {'s1': 'correct', 's2': 'correct', 's3': 'incorrect'}
+    """
+
+    if not verification_cot:
+        return {}
+
+    slot_pattern = re.compile(
+        r"\*\*Slot\s+(s\d+):\*\*(.*?)(?=\*\*Slot\s+s\d+:\*\*|\Z)",
+        re.DOTALL | re.IGNORECASE
+    )
+    verdict_pattern = re.compile(r"\\boxed\{(correct|incorrect)\}", re.IGNORECASE)
+
+    verdicts = {}
+    for slot, content in slot_pattern.findall(verification_cot):
+        m = verdict_pattern.search(content)
+        verdicts[slot.lower()] = m.group(1).lower() if m else "unknown"
+    return verdicts
+
+def build_verified_think(original_think: str, verification_cot: str, keep_unknown: bool = False) -> str:
+    """
+    用 PRM verdict 过滤 original_think 里的 slots，拼回一个字符串。
+    - keep_unknown=False: 只保留 correct
+    - keep_unknown=True: correct + unknown 都保留
+    """
+    slots = extract_slots_with_prefix(original_think)  # ["s1: ...", "s2: ..."]
+    verdicts = extract_prm_verdicts(verification_cot)  # {"s1": "correct", ...}
+
+    kept = []
+    for slot_text in slots:
+        # slot_id: "s1"
+        m = re.match(r"\s*(s\d+)\s*:", slot_text, flags=re.I)
+        if not m:
+            continue
+        slot_id = m.group(1).lower()
+        v = verdicts.get(slot_id, "unknown")
+
+        if v == "correct" or (keep_unknown and v == "unknown"):
+            kept.append(slot_text)
+
+    # 兜底：如果全被过滤，至少返回空串（或者你也可以返回 original_think）
+    return "\n".join(kept).strip()
+
+def build_prm_verify_prompt(slots, problem, k=3):
+    """
+    Build prompt for the ThinkPRM-14B model to verify reasoning slots.
+    code task need to be implemented later
+    """
+    prompt = f"""You are given a math problem and {k} independent reasoning fragments (slots) about this problem:
+
+    [Math Problem]
+
+    {problem}
+
+    [Solutions]
+
+    {slots}
+
+    Review and critique each step in the proposed solutions to determine whether each step is correct. If the solution is incomplete, only verify the provided steps.
+    """
+
+    return prompt
+
 
 # ==================================================================
 
@@ -185,7 +309,7 @@ def get_data_chunk(data, num_node, node_idx):
     return data[start_idx:end_idx]
 
 
-import socket
+
 
 def _patch_safe_destroy():
     import torch.distributed as dist
@@ -311,7 +435,7 @@ def _patch_dist_port(port: int):
     _dist.init_process_group = _wrapped
 
 
-import random 
+
 def random_select(data_list, random_k):
     data_list = random.sample(data_list, random_k)
     return data_list
@@ -385,12 +509,6 @@ if __name__ == "__main__":
 
     signal.signal(signal.SIGINT,  _sig_handler)
     signal.signal(signal.SIGTERM, _sig_handler)
-
-
-
-
-
-
 
 
 
@@ -473,6 +591,16 @@ if __name__ == "__main__":
         random_select_num = int(random_select_num / num_node)
         random_select_num = min(random_select_num, len(data))
         data = random_select(data, random_select_num)
+    
+    # ==================== Data Sampling Control ====================
+    # Allow further sampling for AR-NAR testing (e.g., use only 10% of data)
+    if hasattr(config.rollout, "data_sample_ratio"):
+        sample_ratio = float(config.rollout.data_sample_ratio)
+        if 0 < sample_ratio < 1.0:
+            sample_size = max(1, int(len(data) * sample_ratio))
+            data = random_select(data, sample_size)
+            cprint(f"🎯 Using {sample_ratio*100:.0f}% of data ({sample_size}/{len(data)} tasks) for NAR→AR generation", "yellow", attrs=["bold"])
+    
     num = len(data)
 
     # ==================== Model Paths ====================
@@ -483,19 +611,25 @@ if __name__ == "__main__":
     nar_model_path = os.path.expanduser(
         getattr(config.model, "nar_model_path", pretrained_model)
     )
+
+    prm_path = os.path.expanduser(
+        getattr(config.model, "prm_path", pretrained_model)
+    )
+
     
-    # Use NAR tokenizer for length calculation
-    tokenizer = AutoTokenizer.from_pretrained(nar_model_path, trust_remote_code=True)
+    # Load tokenizers early
+    nar_tokenizer = AutoTokenizer.from_pretrained(nar_model_path, trust_remote_code=True)
+    ar_tokenizer = None
     
     block_size = config.rollout.block_size
     
 
-    # ==================== Check if AR-NAR mode is enabled ====================
+    # ==================== Check if NAR→AR mode is enabled ====================
     use_ar_nar = hasattr(config.model, "ar_model_path") and hasattr(config.model, "nar_model_path")
     
     if use_ar_nar:
         cprint("=" * 80, "cyan")
-        cprint("AR→NAR Architecture Enabled", "cyan", attrs=["bold"])
+        cprint("NAR→AR Architecture Enabled", "cyan", attrs=["bold"])
         cprint(f"AR Model:  {ar_model_path}", "cyan")
         cprint(f"NAR Model: {nar_model_path}", "cyan")
         cprint("=" * 80, "cyan")
@@ -507,6 +641,11 @@ if __name__ == "__main__":
     generation_prompts = []
     prefix_list = []
     index_list = []
+    restored_outputs = []
+    restored_steps = []
+    training_outputs = []
+    training_steps = []
+    tokenizer_for_length = nar_tokenizer
     for i in range(num):
         # preprocess
         if code_task:
@@ -527,28 +666,27 @@ if __name__ == "__main__":
         
         # Initialize AR-NAR specific fields
         if use_ar_nar:
-            data[i]["ar_thinks"] = []
+            data[i]["nar_thinks"] = []
+            data[i]["prm_verified_thinks"] = []
+            data[i]["ar_answers"] = []
     
 
 
     # ==================== Generation Logic ====================
     
     if use_ar_nar:
-        # ========== AR→NAR Two-Stage Generation ==========
-        from jetengine_ext.llm import LLM
-        from jetengine_ext.sampling_params import SamplingParams
+        # ========== NAR→PRM→AR Three-Stage Generation ==========
+        # from jetengine_ext.llm import LLM
+        # from jetengine_ext.sampling_params import SamplingParams
         
         cprint("=" * 80, "green")
-        cprint("Starting AR→NAR Two-Stage Generation", "green", attrs=["bold"])
+        cprint("Starting NAR→PRM→AR Three-Stage Generation", "green", attrs=["bold"])
         cprint("=" * 80, "green")
         
-        # ----------------- Stage A: AR generates THINK -----------------
-        cprint("\n[Stage A] AR Model: Generating Reasoning (THINK)...", "cyan", attrs=["bold"])
+        # ----------------- Stage A: NAR generates THINK -----------------
+        cprint("\n[Stage A] NAR Model: Generating Reasoning (THINK)...", "cyan", attrs=["bold"])
         
-        # Get AR rollout config (fallback to regular rollout if not specified)
-        ar_config = getattr(config, "ar_rollout", config.rollout)
-        
-        ar_prompts = []
+        nar_prompts = []
         task_indices = []  # Track which task each prompt belongs to
         for i in range(num):
             for _ in range(k_sample):
@@ -557,11 +695,167 @@ if __name__ == "__main__":
                 if code_task and data[i].get("test_method") == "function" and "prefix" in data[i]:
                     question = data[i]["prefix"] + question
                 
-                ar_prompts.append(build_ar_think_prompt(question, code_task=code_task))
+                nar_prompts.append(build_nar_think_prompt(question, k=3, code_task=code_task))
                 task_indices.append(i)
         
-        # ========== Use transformers for AR generation (simpler and more reliable) ==========
-        import torch
+        # NAR sampling parameters (trainable model)
+        nar_sp = JetSamplingParams(
+            temperature=float(config.rollout.temperature),
+            topk=int(config.rollout.top_k),
+            topp=float(config.rollout.top_p),
+            max_tokens=int(config.rollout.max_token),
+            remasking_strategy=config.rollout.remasking_strategy,
+            block_length=block_size,
+            denoising_steps=int(config.rollout.denoising_steps_per_block),
+            dynamic_threshold=float(config.rollout.dynamic_threshold)
+        )
+        
+        nar_tp = int(config.rollout.tensor_parallel_size)
+        nar_max_active = int(config.rollout.max_active)
+        
+        # Create NAR engine
+        nar_llm = JetLLM(
+            nar_model_path,
+            enforce_eager=(nar_tp == 1),
+            tensor_parallel_size=nar_tp,
+            mask_token_id=151669,
+            block_length=block_size
+        )
+        
+        # Generate THINK with NAR
+        nar_outputs = nar_llm.generate_streaming(nar_prompts, nar_sp, max_active=nar_max_active)
+        
+        nar_thinks_raw = []
+        nar_step_maps = []
+        for o in nar_outputs:
+            nar_thinks_raw.append(o["text"])
+            nar_step_maps.append(o.get("first_unmask_times", []))
+        
+        # Cleanup NAR engine
+        try:
+            if hasattr(nar_llm, "shutdown"):
+                nar_llm.shutdown()
+        except Exception:
+            pass
+        
+        # Extract THINK content for AR prompt
+        cleaned_thinks = []
+        pattern = re.compile(r"<think>(.*?)</think>", re.DOTALL)
+        for text in nar_thinks_raw:
+            match = pattern.search(text)
+            if match:
+                cleaned_thinks.append(match.group(1).strip())
+            else:
+                cleaned_thinks.append(text.strip())
+        
+        cprint(f"✓ Generated {len(nar_thinks_raw)} THINK outputs from NAR model", "green")
+
+
+
+        # ----------------- Stage B: PRM verify THINK -----------------
+        use_prm = config.prm.verify
+        if use_prm:
+
+            cprint("\n[Stage B] PRM Model: Verifying Reasoning (THINK)...", "cyan", attrs=["bold"])
+            prm_prompts = []
+            for j, i_task in enumerate(task_indices):
+                prm_prompts.append(
+                    build_prm_verify_prompt(cleaned_thinks[j], data[i_task]["question"])
+                )
+
+            ## ========== Use vllm for PRM verification (frozen model) ========== 
+
+            prm_tokenizer = AutoTokenizer.from_pretrained(prm_path)
+            prm = LLM(model=prm_path, max_model_len=2048, enforce_eager=True, tensor_parallel_size=tp)  # 你需要的话也可加 enforce_eager=True
+
+            prm_sp = SamplingParams(
+                temperature=0.0,
+                max_tokens=4096,
+                stop=None
+            )
+
+            # 把 prm_prompts 包成 PRM 的 chat template
+            chat_prompts = []
+            for p in prm_prompts:
+                chat_prompts.append(
+                    prm_tokenizer.apply_chat_template(
+                        [{"role": "user", "content": p}],
+                        tokenize=False,
+                        add_generation_prompt=True
+                    ) + "Let's verify slot by slot:"
+                )
+
+            # vLLM 批量生成
+            prm_outputs = []
+            prm_batch_size = 8
+            cprint(f"Generating {len(prm_prompts)} VERIFIED THINK outputs in batches of {prm_batch_size}...", "cyan")
+
+            for st in range(0, len(chat_prompts), prm_batch_size):
+                batch = chat_prompts[st: st + prm_batch_size]
+                out = prm.generate(batch, prm_sp)   # 顺序与 batch 输入一致
+                prm_outputs.extend(out)
+
+            # 保险：确保一一对应（如果不等，直接 raise，避免 silent bug）
+            if len(prm_outputs) != len(chat_prompts):
+                raise RuntimeError(f"vLLM outputs mismatch: {len(prm_outputs)} vs {len(chat_prompts)}")
+
+            # 每条生成一个 verified think 字符串
+            prm_verified_thinks = []
+            for j in range(len(prm_outputs)):
+                verification_cot = prm_outputs[j].outputs[0].text if prm_outputs[j].outputs else ""
+                try:
+                    verified = build_verified_think(
+                        original_think=cleaned_thinks[j],
+                        verification_cot=verification_cot,
+                        keep_unknown=False  # 只保留 correct；如果你想 unknown 也保留改成 True
+                    )
+                except Exception:
+                    # 兜底：解析炸了也要保证长度对齐
+                    verified = ""  # 或者 verified = cleaned_thinks[j]
+                prm_verified_thinks.append(verified)
+
+            # 1) 先关 vLLM engine（关键）
+            try:
+                shutdown_vllm(prm)
+            except Exception as e:
+                print(f"[WARN] shutdown failed: {e}")
+
+
+            assert len(prm_verified_thinks) == len(prm_prompts)
+        
+        else:
+            cprint("\n[Stage B] PRM Model: Skip Verifying Reasoning (THINK)...", "cyan", attrs=["bold"])
+            prm_verified_thinks = cleaned_thinks
+
+
+  
+        # ----------------- Stage C: AR generates ANSWER -----------------
+
+        cprint("\n[Stage C] AR Model: Generating Answers (based on THINK)...", "cyan", attrs=["bold"])
+        
+        ## Get AR rollout config (fallback to regular rollout if not specified)
+        ar_config = getattr(config, "ar_rollout", config.rollout)
+        
+        
+        ## Build AR prompts with NAR's thinking
+        ar_prompts = []
+        for j, i_task in enumerate(task_indices):
+            test_method = data[i_task].get("test_method", "function") if code_task else "function"
+            
+            # For code tasks with function test method, prepend prefix to question
+            question = data[i_task]["question"]
+            if code_task and test_method == "function" and "prefix" in data[i_task]:
+                question = data[i_task]["prefix"] + question
+            
+            ar_prompts.append(build_ar_answer_prompt(
+                question, 
+                prm_verified_thinks[j],
+                code_task=code_task,
+                test_method=test_method
+            ))
+        
+        # ========== Use transformers for AR generation (frozen model) ==========
+
         
         # Load AR model and tokenizer
         ar_tokenizer = AutoTokenizer.from_pretrained(ar_model_path, trust_remote_code=True)
@@ -582,9 +876,9 @@ if __name__ == "__main__":
         
         do_sample = ar_temperature > 0
         
-        # Generate THINK in batches
-        think_list = []
-        cprint(f"Generating {len(ar_prompts)} THINK outputs in batches of {ar_batch_size}...", "cyan")
+        # Generate ANSWER in batches
+        ar_outputs = []
+        cprint(f"Generating {len(ar_prompts)} ANSWER outputs in batches of {ar_batch_size}...", "cyan")
         
         with torch.no_grad():  # No gradient needed for AR
             for batch_start in range(0, len(ar_prompts), ar_batch_size):
@@ -616,100 +910,33 @@ if __name__ == "__main__":
                 
                 # Decode only the generated part (not the prompt)
                 for i, gen_ids in enumerate(generated_ids):
-                    prompt_len = inputs["input_ids"][i].shape[0]
+                    prompt_len = int(inputs["attention_mask"][i].sum().item())
                     output_ids = gen_ids[prompt_len:].tolist()
                     generated_text = ar_tokenizer.decode(output_ids, skip_special_tokens=True)
-                    think_list.append(generated_text.strip())
+                    ar_outputs.append(generated_text.strip())
                 
                 cprint(f"  Batch {batch_start//ar_batch_size + 1}/{(len(ar_prompts) + ar_batch_size - 1)//ar_batch_size} done", "cyan")
         
         # Clean up AR model to free memory
         del ar_model
-        del ar_tokenizer
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
         
-        # Extract THINK content (if wrapped in <think> tags)
-        cleaned_thinks = []
-        pattern = re.compile(r"<think>(.*?)</think>", re.DOTALL)
-        for text in think_list:
-            match = pattern.search(text)
-            if match:
-                cleaned_thinks.append(match.group(1).strip())
-            else:
-                # If no <think> tags, use the whole output
-                cleaned_thinks.append(text.strip())
-        think_list = cleaned_thinks
+        cprint(f"✓ Generated {len(ar_outputs)} ANSWER outputs from AR model", "green")
         
-        cprint(f"✓ Generated {len(think_list)} THINK outputs from AR model", "green")
+        # Keep references for downstream processing
+        restored_outputs = ar_outputs
+        restored_steps = [None] * len(ar_outputs)
+        training_outputs = nar_thinks_raw
+        training_steps = nar_step_maps
+        tokenizer_for_length = ar_tokenizer
         
-        
-        # ----------------- Stage B: NAR generates ANSWER -----------------
-        cprint("\n[Stage B] NAR Model: Generating Answers (based on THINK)...", "cyan", attrs=["bold"])
-        
-        # Build NAR prompts with AR's thinking
-        nar_prompts = []
+        # Store NAR thinks in data (retain existing key for compatibility)
         for j, i_task in enumerate(task_indices):
-            test_method = data[i_task].get("test_method", "function") if code_task else "function"
-            
-            # For code tasks with function test method, prepend prefix to question
-            question = data[i_task]["question"]
-            if code_task and test_method == "function" and "prefix" in data[i_task]:
-                question = data[i_task]["prefix"] + question
-            
-            nar_prompts.append(build_nar_answer_prompt(
-                question, 
-                think_list[j],
-                code_task=code_task,
-                test_method=test_method
-            ))
-        
-        # NAR sampling parameters
-        nar_sp = SamplingParams(
-            temperature=float(config.rollout.temperature),
-            topk=int(config.rollout.top_k),
-            topp=float(config.rollout.top_p),
-            max_tokens=int(config.rollout.max_token),
-            remasking_strategy=config.rollout.remasking_strategy,
-            block_length=block_size,
-            denoising_steps=int(config.rollout.denoising_steps_per_block),
-            dynamic_threshold=float(config.rollout.dynamic_threshold)
-        )
-        
-        nar_tp = int(config.rollout.tensor_parallel_size)
-        nar_max_active = int(config.rollout.max_active)
-        
-        # Create NAR engine
-        nar_llm = LLM(
-            nar_model_path,
-            enforce_eager=(nar_tp == 1),
-            tensor_parallel_size=nar_tp,
-            mask_token_id=151669,
-            block_length=block_size
-        )
-        
-        # Generate with NAR
-        nar_outputs = nar_llm.generate_streaming(nar_prompts, nar_sp, max_active=nar_max_active)
-        
-        # Extract outputs and step maps
-        restored_outputs = []
-        restored_steps = []
-        for o in nar_outputs:
-            restored_outputs.append(o["text"])
-            restored_steps.append(o.get("first_unmask_times", []))
-        
-        # Cleanup NAR engine
-        try:
-            if hasattr(nar_llm, "shutdown"):
-                nar_llm.shutdown()
-        except Exception:
-            pass
-        
-        cprint(f"✓ Generated {len(restored_outputs)} ANSWER outputs from NAR model", "green")
-        
-        # Store AR thinks in data
-        for j, i_task in enumerate(task_indices):
-            data[i_task]["ar_thinks"].append(think_list[j])
+            data[i_task].setdefault("nar_thinks", [])
+            data[i_task].setdefault("ar_answers", [])
+            data[i_task]["nar_thinks"].append(nar_thinks_raw[j])
+            data[i_task]["ar_answers"].append(ar_outputs[j])
         
         cprint("\n" + "=" * 80, "green")
         cprint("Two-Stage Generation Completed!", "green", attrs=["bold"])
@@ -727,7 +954,6 @@ if __name__ == "__main__":
         shuffled_prompts = [all_prompts[i] for i in shuffled_idx]
 
 
-        import torch, math
         print(f"[preflight] CUDA_VISIBLE_DEVICES={os.environ.get('CUDA_VISIBLE_DEVICES')}")
         print(f"[preflight] parent sees torch.cuda.device_count()={torch.cuda.device_count()}")
 
@@ -902,6 +1128,9 @@ if __name__ == "__main__":
 
         cprint("generation job done!", "green")
 
+        training_outputs = restored_outputs
+        training_steps = restored_steps
+        tokenizer_for_length = nar_tokenizer
 
 
     # ==================== Calculate Response Lengths ====================
@@ -923,7 +1152,7 @@ if __name__ == "__main__":
             lengths.append(len(tokenizer.encode(s_clean, add_special_tokens=False)))
         return lengths
 
-    response_length = get_token_lengths(restored_outputs, tokenizer)
+    response_length = get_token_lengths(restored_outputs, tokenizer_for_length)
     mean_response_length = sum(response_length) / max(1, len(response_length))
     
     cprint(f"\nMean response length: {mean_response_length:.2f} tokens", "yellow")
@@ -931,23 +1160,26 @@ if __name__ == "__main__":
 
 
     # ==================== Process Generated Outputs ====================
-    i = 0
-    for full_output in restored_outputs:
+    for i, final_output in enumerate(restored_outputs):
         if code_task:
             if data[int(i/k_sample)]["test_method"] == "function":
-                extracted_output = extract_code(prefix_list[i] + full_output)
+                extracted_output = extract_code(prefix_list[i] + final_output)
             else:
-                extracted_output = extract_code(full_output)
+                extracted_output = extract_code(final_output)
         else:
-            extracted_output = extract_final_boxed_answer(full_output)
+            extracted_output = extract_final_boxed_answer(final_output)
         
         index_i = index_list[i]
-        data[index_i]["full_output"].append(full_output)
-        step_map_i = restored_steps[i] if restored_steps[i] is not None else []
+        data[index_i]["full_output"].append(training_outputs[i])
+        step_map_i = training_steps[i] if training_steps and training_steps[i] is not None else []
         data[index_i]["step_map"].append(step_map_i)
         data[index_i]["extracted_output"].append(extracted_output)
         data[index_i]["response_length"].append(response_length[i])
-        i += 1
+        if use_ar_nar:
+            data[index_i].setdefault("ar_full_output", [])
+            data[index_i].setdefault("nar_good_thinks", [])
+            data[index_i]["nar_good_thinks"].append(prm_verified_thinks[i])
+            data[index_i]["ar_full_output"].append(final_output)
 
     # output the data
     if num_node > 1:

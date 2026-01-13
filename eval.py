@@ -4,6 +4,22 @@ import subprocess
 from termcolor import cprint
 
 from omegaconf import DictConfig, ListConfig, OmegaConf
+
+env = os.environ.copy()
+env["XDG_CACHE_HOME"] = os.path.expanduser("~/.cache")
+env["TRITON_CACHE_DIR"] = os.path.expanduser("~/.cache/triton")
+env["TORCHINDUCTOR_CACHE_DIR"] = os.path.expanduser("~/.cache/torchinductor")
+
+# Default envs to stabilize NCCL on single-node GPU boxes and keep logs UTF-8.
+ENV_DEFAULTS = {
+    "PYTHONUTF8": "1",
+    "PYTHONIOENCODING": "utf-8",
+    "NCCL_IB_DISABLE": "1",
+    "NCCL_P2P_DISABLE": "1",
+    "NCCL_SHM_DISABLE": "1",
+}
+
+
 def get_config():
     cli_conf = OmegaConf.from_cli()
     yaml_conf = OmegaConf.load(cli_conf.config)

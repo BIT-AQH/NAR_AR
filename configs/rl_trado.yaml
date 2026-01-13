@@ -10,18 +10,19 @@ experiment:
   save_every: 10
   eval_every: 10
   current_epoch: 1
-  deepspeed_file: "1_node_8_gpus_deepspeed_zero3"   # 若单机单卡训练，可忽略或换成单卡配置
+  deepspeed_file: "1_node_4_gpus_deepspeed_zero3"   # 若单机单卡训练，可忽略或换成单卡配置
   num_node: 1
   node_index: 0
 
 model:
   # —— 双模型路径：必须填写为你机器上的绝对路径 ——
-  ar_model_path:  "/mnt/beegfs/aqh/models/Qwen/Qwen3-4B-Instruct-2507"         # 只推理（AR→THINK）
-  nar_model_path: "/mnt/beegfs/aqh/models/Gen-Verse/TraDo-4B-Instruct"    # 参与优化（NAR→ANSWER）
+  ar_model_path:  "/opt/tiger/sahara/models/Qwen/Qwen3-4B-Instruct-2507"         # 只推理（AR→THINK）
+  nar_model_path: "/opt/tiger/sahara/models/Gen-Verse/TraDo-4B-Instruct"    # 参与优化（NAR→ANSWER）
+  prm_path: "/opt/tiger/sahara/models/ThinkPRM-14B"
 
   # 旧字段保留给历史代码
-  pretrained_model: "/mnt/beegfs/aqh/models/Gen-Verse/TraDo-4B-Instruct"
-  optimized_name: "TraDo-4B-RL-Test"     # ckpt 输出名
+  pretrained_model: "/opt/tiger/sahara/models/Gen-Verse/TraDo-4B-Instruct"
+  optimized_name: "TraDo-4B-RL-NoPRM"     # ckpt 输出名
   model_base: "trado"             # 被优化的基座（NAR）
 
 dataset:
@@ -31,7 +32,7 @@ dataset:
 
 # —— NAR 采样（ANSWER）——
 rollout:
-  tensor_parallel_size: 1           # 单卡=1；多卡再调大（注意你的脚本对内存很敏感）
+  tensor_parallel_size: 4           # 单卡=1；多卡再调大（注意你的脚本对内存很敏感）
   max_active: 128                   # 你原来是 256；若 OOM，先降这里
   num_task_per_step: 64
   num_response_per_task: 8          # 你原是 16，64*16=1024 条/step 很吃显存；先减半更稳
@@ -45,10 +46,15 @@ rollout:
   dynamic_threshold: 0.9
   start_with_think: False           # THINK 由 AR 负责，这里保持 False
 
+prm:
+  tensor_parallel_size: 4
+  verify: False
+  guide: False
+
 
 # —— AR 采样（THINK，仅推理）——
 ar_rollout:
-  tensor_parallel_size: 1
+  tensor_parallel_size: 4
   max_active: 128
   temperature: 0.3                  # THINK 更稳健
   top_p: 0.9

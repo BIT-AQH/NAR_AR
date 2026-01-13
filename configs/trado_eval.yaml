@@ -6,7 +6,7 @@ experiment:
 
 
 
-model: "/abs/path/of/model" # absolute path of your model
+model: "/opt/tiger/sahara/NAR_AR_1228/rl_trado/ckpt/TraDo-4B-RL-Test" # absolute path of your model
 model_base: "trado" 
 
 
@@ -19,7 +19,7 @@ execute:
     num_chunk: 128
 
 rollout:
-    tensor_parallel_size: 1 # set to 1 by default, if oom, try reduce max_active first, if still oom, set tensor_parallel_size to 8
+    tensor_parallel_size: 4 # set to 1 by default, if oom, try reduce max_active first, if still oom, set tensor_parallel_size to 8
     max_active: 256
     num_response_per_task: 3
     temperature: 1.0
